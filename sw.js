@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sky-dash-v1';
+const CACHE_NAME = 'sky-dash-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -22,14 +22,31 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Network-first for HTML so updates reach phones right away; cache-first for icons/static assets
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  const req = event.request;
+  const isNav = req.mode === 'navigate' || (req.headers.get('accept') || '').includes('text/html');
+
+  if (isNav) {
+    event.respondWith(
+      fetch(req).then((res) => {
+        if (res && res.status === 200) {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+        }
+        return res;
+      }).catch(() => caches.match(req).then((c) => c || caches.match('./index.html')))
+    );
+    return;
+  }
+
   event.respondWith(
-    caches.match(event.request).then((cached) =>
-      cached || fetch(event.request).then((res) => {
+    caches.match(req).then((cached) =>
+      cached || fetch(req).then((res) => {
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
         }
         return res;
       }).catch(() => caches.match('./index.html'))

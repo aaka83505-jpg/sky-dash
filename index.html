@@ -299,61 +299,74 @@
       const shareBtn = document.getElementById('shareBtn');
       const shareHint = document.getElementById('shareHint');
 
-      // Logical vertical world height stays constant for identical physics on phone & desktop
-      const WORLD_H = 420;
-      const GROUND_H = 52;
+      // Core playable band + guaranteed zoomed-out horizontal framing (shows 2+ pillars on mobile!)
+      const WORLD_H = 500;
+      const GROUND_H = 56;
       const PLAY_H = WORLD_H - GROUND_H;
+      const MIN_WORLD_W = 580;
 
       let displayW = 720;
       let displayH = 386;
       let scale = 1;
       let worldW = 720;
+      let viewTop = 0;   // negative when portrait screen has extra panoramic sky above y=0
+      let viewBot = WORLD_H; // > WORLD_H when portrait screen has extra ground below
 
       function resize() {
         const rect = stageWrap.getBoundingClientRect();
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         displayW = Math.max(260, Math.round(rect.width));
-        displayH = Math.max(240, Math.round(rect.height));
+        displayH = Math.max(220, Math.round(rect.height));
         canvas.width = Math.round(displayW * dpr);
         canvas.height = Math.round(displayH * dpr);
-        scale = displayH / WORLD_H;
+
+        const scaleByH = displayH / WORLD_H;
+        const scaleByW = displayW / MIN_WORLD_W;
+        scale = Math.min(scaleByH, scaleByW);
         worldW = displayW / scale;
-        ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+        const visibleH = displayH / scale;
+        const extraH = Math.max(0, visibleH - WORLD_H);
+
+        // Place playable action slightly lower-middle for comfortable thumb reach & panoramic sky above
+        viewTop = -extraH * 0.62;
+        viewBot = WORLD_H + extraH * 0.38;
+
+        ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, -dpr * scale * viewTop);
       }
 
-      // Game modes
+      // Smooth, floaty, fair arcade physics (no harsh plummet!)
       const MODES = {
         classic: {
           label: 'Classic',
-          gravity: 1280,
-          jumpVel: -368,
-          maxFall: 580,
-          startSpeed: 168,
-          maxSpeed: 242,
-          speedRamp: 2.2,
-          baseGap: 124,
-          minGap: 94,
-          gapShrink: 0.72,
-          baseSpacing: 246,
-          minSpacing: 212
+          gravity: 650,
+          jumpVel: -268,
+          maxFall: 275,
+          startSpeed: 120,
+          maxSpeed: 184,
+          speedRamp: 1.45,
+          baseGap: 158,
+          minGap: 118,
+          gapShrink: 0.62,
+          baseSpacing: 222,
+          minSpacing: 192
         },
         dash: {
           label: 'Dash',
-          gravity: 1560,
-          jumpVel: -404,
-          maxFall: 660,
-          startSpeed: 224,
-          maxSpeed: 304,
-          speedRamp: 2.9,
-          baseGap: 114,
-          minGap: 86,
-          gapShrink: 0.78,
-          baseSpacing: 262,
-          minSpacing: 226
+          gravity: 830,
+          jumpVel: -302,
+          maxFall: 340,
+          startSpeed: 158,
+          maxSpeed: 226,
+          speedRamp: 1.9,
+          baseGap: 142,
+          minGap: 106,
+          gapShrink: 0.7,
+          baseSpacing: 236,
+          minSpacing: 202
         }
       };
 
-      // Sandbox-safe storage (prevents SecurityError inside restricted iframes/WebViews)
+      // Sandbox-safe storage
       const memStore = {};
       function storageGet(key) {
         try {
@@ -372,7 +385,7 @@
         } catch (e) {}
       }
 
-      // Universal rounded-rect canvas helper (works even on older mobile WebViews)
+      // Universal rounded-rect canvas helper
       function roundRectPath(x, y, w, h, r) {
         const rr = Math.min(r, w / 2, h / 2);
         ctx.beginPath();
@@ -384,7 +397,7 @@
         ctx.closePath();
       }
 
-      const STORAGE_PREFIX = 'skydash_v1_';
+      const STORAGE_PREFIX = 'skydash_v2_';
       let currentMode = storageGet(STORAGE_PREFIX + 'mode') === 'dash' ? 'dash' : 'classic';
       let muted = storageGet(STORAGE_PREFIX + 'muted') === '1';
 
@@ -393,23 +406,118 @@
         dash: parseInt(storageGet(STORAGE_PREFIX + 'best_dash') || '0', 10) || 0
       };
 
-      // Audio synthesizer (zero external files)
+      // ============================================================
+      // Rich Mobile-Safe Web Audio Engine (Tap, Continuous Flight, Firecracker Crash)
+      // ============================================================
       let audioCtx = null;
+      let noiseBuffer = null;
+      let masterGain = null;
+      let flightGain = null;
+      let flightFilter = null;
+      let flightOsc = null;
+      let flightOscGain = null;
+      let audioUnlocked = false;
+
+      function createNoiseBuffer(ac) {
+        const len = ac.sampleRate * 2;
+        const buf = ac.createBuffer(1, len, ac.sampleRate);
+        const data = buf.getChannelData(0);
+        let last = 0;
+        for (let i = 0; i < len; i++) {
+          const white = Math.random() * 2 - 1;
+          // Slight pink-ish blend for warmer wind & fuller firecracker boom
+          last = (last + 0.08 * white) / 1.08;
+          data[i] = white * 0.65 + last * 1.4;
+        }
+        return buf;
+      }
+
+      function setupContinuousFlight(ac) {
+        if (flightGain) return;
+        // Looping filtered breeze / rushing sky sound
+        const windSrc = ac.createBufferSource();
+        windSrc.buffer = noiseBuffer;
+        windSrc.loop = true;
+
+        flightFilter = ac.createBiquadFilter();
+        flightFilter.type = 'bandpass';
+        flightFilter.frequency.value = 520;
+        flightFilter.Q.value = 0.85;
+
+        flightGain = ac.createGain();
+        flightGain.gain.value = 0.0001;
+
+        windSrc.connect(flightFilter);
+        flightFilter.connect(flightGain);
+        flightGain.connect(masterGain);
+        windSrc.start();
+
+        // Subtle soft aerodynamic hum modulated by rhythmic wing flutter
+        flightOsc = ac.createOscillator();
+        flightOsc.type = 'triangle';
+        flightOsc.frequency.value = 115;
+
+        flightOscGain = ac.createGain();
+        flightOscGain.gain.value = 0.0001;
+
+        flightOsc.connect(flightOscGain);
+        flightOscGain.connect(masterGain);
+        flightOsc.start();
+      }
+
       function ensureAudio() {
-        if (muted) return null;
         try {
           if (!audioCtx) {
             const AC = window.AudioContext || window.webkitAudioContext;
             if (!AC) return null;
             audioCtx = new AC();
+            masterGain = audioCtx.createGain();
+            masterGain.gain.value = muted ? 0 : 0.9;
+            masterGain.connect(audioCtx.destination);
+            noiseBuffer = createNoiseBuffer(audioCtx);
+            setupContinuousFlight(audioCtx);
+          }
+          if (masterGain) {
+            masterGain.gain.setTargetAtTime(muted ? 0 : 0.9, audioCtx.currentTime, 0.03);
           }
           if (audioCtx.state === 'suspended') {
             audioCtx.resume().catch(() => {});
           }
-          return audioCtx;
+          if (!audioUnlocked && audioCtx.state === 'running') {
+            // Tiny silent pulse satisfies strict mobile Safari/Chrome unlock
+            const silent = audioCtx.createBuffer(1, 1, 22050);
+            const src = audioCtx.createBufferSource();
+            src.buffer = silent;
+            src.connect(audioCtx.destination);
+            src.start(0);
+            audioUnlocked = true;
+          }
+          return muted ? null : audioCtx;
         } catch (e) {
           return null;
         }
+      }
+
+      function updateFlightAudio(active, speedFrac, vy, tNow) {
+        if (!audioCtx || !flightGain || !flightFilter || !flightOscGain || !flightOsc) return;
+        const now = audioCtx.currentTime;
+        if (!active || muted || document.hidden) {
+          flightGain.gain.setTargetAtTime(0.0001, now, 0.08);
+          flightOscGain.gain.setTargetAtTime(0.0001, now, 0.08);
+          return;
+        }
+        // Rhythmic wing-breeze swell while soaring
+        const flutter = 0.72 + 0.28 * Math.sin(tNow * 14);
+        const climbBoost = vy < 0 ? Math.min(1, Math.abs(vy) / 280) * 0.45 : 0;
+        const windLevel = (0.065 + speedFrac * 0.055 + climbBoost * 0.04) * flutter;
+        const cutoff = 380 + speedFrac * 360 + climbBoost * 380 + Math.sin(tNow * 10) * 55;
+
+        flightGain.gain.setTargetAtTime(windLevel, now, 0.06);
+        flightFilter.frequency.setTargetAtTime(cutoff, now, 0.06);
+
+        const humFreq = 98 + speedFrac * 36 + climbBoost * 28;
+        flightOsc.frequency.setTargetAtTime(humFreq, now, 0.07);
+        flightOscGain.gain.setTargetAtTime(0.022 * flutter, now, 0.06);
       }
 
       const PENTATONIC = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51];
@@ -418,17 +526,37 @@
         const ac = ensureAudio();
         if (!ac) return;
         const now = ac.currentTime;
+
+        // 1. Audible crisp upward hop pop
         const osc = ac.createOscillator();
         const gain = ac.createGain();
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(240, now);
-        osc.frequency.exponentialRampToValueAtTime(470, now + 0.085);
-        gain.gain.setValueAtTime(0.11, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+        osc.frequency.exponentialRampToValueAtTime(540, now + 0.09);
+        gain.gain.setValueAtTime(0.24, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
         osc.connect(gain);
-        gain.connect(ac.destination);
+        gain.connect(masterGain);
         osc.start(now);
-        osc.stop(now + 0.12);
+        osc.stop(now + 0.14);
+
+        // 2. Soft airy wing-flap whoosh
+        if (noiseBuffer) {
+          const ns = ac.createBufferSource();
+          ns.buffer = noiseBuffer;
+          const bp = ac.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.setValueAtTime(480, now);
+          bp.frequency.exponentialRampToValueAtTime(1450, now + 0.09);
+          bp.Q.value = 1.3;
+          const ng = ac.createGain();
+          ng.gain.setValueAtTime(0.2, now);
+          ng.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+          ns.connect(bp);
+          bp.connect(ng);
+          ng.connect(masterGain);
+          ns.start(now, Math.random() * 0.8, 0.12);
+        }
       }
 
       function playScore(perfect, comboLevel) {
@@ -444,13 +572,14 @@
         osc.frequency.setValueAtTime(freq, now);
         if (perfect) {
           osc.frequency.setValueAtTime(freq * 1.25, now + 0.055);
+          osc.frequency.setValueAtTime(freq * 1.5, now + 0.11);
         }
-        gain.gain.setValueAtTime(0.12, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + (perfect ? 0.24 : 0.16));
+        gain.gain.setValueAtTime(0.22, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + (perfect ? 0.3 : 0.2));
         osc.connect(gain);
-        gain.connect(ac.destination);
+        gain.connect(masterGain);
         osc.start(now);
-        osc.stop(now + 0.25);
+        osc.stop(now + 0.32);
       }
 
       function playNearMiss() {
@@ -461,13 +590,13 @@
         const gain = ac.createGain();
         osc.type = 'sine';
         osc.frequency.setValueAtTime(980, now);
-        osc.frequency.exponentialRampToValueAtTime(1480, now + 0.07);
-        gain.gain.setValueAtTime(0.055, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        osc.frequency.exponentialRampToValueAtTime(1580, now + 0.08);
+        gain.gain.setValueAtTime(0.11, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
         osc.connect(gain);
-        gain.connect(ac.destination);
+        gain.connect(masterGain);
         osc.start(now);
-        osc.stop(now + 0.1);
+        osc.stop(now + 0.12);
       }
 
       function playShieldPickup() {
@@ -479,12 +608,12 @@
           const gain = ac.createGain();
           osc.type = 'triangle';
           osc.frequency.setValueAtTime(f, now + i * 0.045);
-          gain.gain.setValueAtTime(0.09, now + i * 0.045);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.045 + 0.22);
+          gain.gain.setValueAtTime(0.18, now + i * 0.045);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.045 + 0.24);
           osc.connect(gain);
-          gain.connect(ac.destination);
+          gain.connect(masterGain);
           osc.start(now + i * 0.045);
-          osc.stop(now + i * 0.045 + 0.24);
+          osc.stop(now + i * 0.045 + 0.26);
         });
       }
 
@@ -492,34 +621,97 @@
         const ac = ensureAudio();
         if (!ac) return;
         const now = ac.currentTime;
+        if (noiseBuffer) {
+          const ns = ac.createBufferSource();
+          ns.buffer = noiseBuffer;
+          const hp = ac.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.setValueAtTime(1200, now);
+          const ng = ac.createGain();
+          ng.gain.setValueAtTime(0.26, now);
+          ng.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+          ns.connect(hp);
+          hp.connect(ng);
+          ng.connect(masterGain);
+          ns.start(now, Math.random() * 0.5, 0.22);
+        }
         const osc = ac.createOscillator();
         const gain = ac.createGain();
         osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(520, now);
-        osc.frequency.exponentialRampToValueAtTime(160, now + 0.18);
-        gain.gain.setValueAtTime(0.11, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+        osc.frequency.setValueAtTime(580, now);
+        osc.frequency.exponentialRampToValueAtTime(140, now + 0.2);
+        gain.gain.setValueAtTime(0.2, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
         osc.connect(gain);
-        gain.connect(ac.destination);
+        gain.connect(masterGain);
         osc.start(now);
-        osc.stop(now + 0.22);
+        osc.stop(now + 0.24);
       }
 
+      // Dramatic crash BOOM + firecracker spark crackles!
       function playCrash() {
         const ac = ensureAudio();
         if (!ac) return;
         const now = ac.currentTime;
-        const osc = ac.createOscillator();
-        const gain = ac.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(190, now);
-        osc.frequency.exponentialRampToValueAtTime(58, now + 0.24);
-        gain.gain.setValueAtTime(0.16, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-        osc.connect(gain);
-        gain.connect(ac.destination);
-        osc.start(now);
-        osc.stop(now + 0.3);
+
+        // 1. Deep punchy wall-impact thud
+        const boom = ac.createOscillator();
+        const boomGain = ac.createGain();
+        boom.type = 'sine';
+        boom.frequency.setValueAtTime(170, now);
+        boom.frequency.exponentialRampToValueAtTime(34, now + 0.28);
+        boomGain.gain.setValueAtTime(0.45, now);
+        boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+        boom.connect(boomGain);
+        boomGain.connect(masterGain);
+        boom.start(now);
+        boom.stop(now + 0.36);
+
+        // 2. Crunch / firecracker burst noise
+        if (noiseBuffer) {
+          const burst = ac.createBufferSource();
+          burst.buffer = noiseBuffer;
+          const lp = ac.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.setValueAtTime(2800, now);
+          lp.frequency.exponentialRampToValueAtTime(260, now + 0.36);
+          const bg = ac.createGain();
+          bg.gain.setValueAtTime(0.42, now);
+          bg.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+          burst.connect(lp);
+          lp.connect(bg);
+          bg.connect(masterGain);
+          burst.start(now, Math.random() * 0.4, 0.4);
+
+          // 3. Firecracker spark crackle pops!
+          [0.055, 0.115, 0.185, 0.25].forEach((delay, i) => {
+            const pop = ac.createBufferSource();
+            pop.buffer = noiseBuffer;
+            const hp = ac.createBiquadFilter();
+            hp.type = 'highpass';
+            hp.frequency.value = 1800 + i * 420;
+            const pg = ac.createGain();
+            pg.gain.setValueAtTime(0.24 - i * 0.035, now + delay);
+            pg.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.055);
+            pop.connect(hp);
+            hp.connect(pg);
+            pg.connect(masterGain);
+            pop.start(now + delay, Math.random() * 0.8, 0.065);
+          });
+        }
+
+        // 4. Short retro arcade descending tone
+        const desc = ac.createOscillator();
+        const dg = ac.createGain();
+        desc.type = 'sawtooth';
+        desc.frequency.setValueAtTime(220, now);
+        desc.frequency.exponentialRampToValueAtTime(52, now + 0.28);
+        dg.gain.setValueAtTime(0.16, now);
+        dg.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+        desc.connect(dg);
+        dg.connect(masterGain);
+        desc.start(now);
+        desc.stop(now + 0.34);
       }
 
       function playNewBest() {
@@ -531,12 +723,12 @@
           const gain = ac.createGain();
           osc.type = 'triangle';
           osc.frequency.setValueAtTime(f, now + i * 0.065);
-          gain.gain.setValueAtTime(0.1, now + i * 0.065);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.065 + 0.32);
+          gain.gain.setValueAtTime(0.18, now + i * 0.065);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.065 + 0.34);
           osc.connect(gain);
-          gain.connect(ac.destination);
+          gain.connect(masterGain);
           osc.start(now + i * 0.065);
-          osc.stop(now + i * 0.065 + 0.35);
+          osc.stop(now + i * 0.065 + 0.36);
         });
       }
 
@@ -544,35 +736,35 @@
       const PALETTES = [
         { // Crisp Morning
           skyTop: [74, 168, 224], skyMid: [152, 214, 240], skyBot: [255, 240, 207],
-          sunColor: '#fff6cc', sunGlow: 'rgba(255, 232, 148, 0.45)',
+          sunColor: '#fff6cc', sunGlow: 'rgba(255, 232, 148, 0.48)',
           mFar: [120, 173, 205], mNear: [86, 145, 168],
           hill: [73, 152, 108], grass: '#4da84f', grassDark: '#35803a', soil: '#c98a52', soilDark: '#a66d3c',
           pillar: [44, 134, 102], pillarLight: [95, 184, 145], pillarDark: [25, 88, 66],
-          cloud: 'rgba(255, 255, 255, 0.88)', stars: 0, moon: 0
+          cloud: 'rgba(255, 255, 255, 0.88)', stars: 0
         },
         { // Golden Hour
           skyTop: [228, 128, 92], skyMid: [248, 184, 114], skyBot: [255, 232, 178],
-          sunColor: '#ffe082', sunGlow: 'rgba(255, 193, 7, 0.45)',
+          sunColor: '#ffe082', sunGlow: 'rgba(255, 193, 7, 0.48)',
           mFar: [179, 122, 118], mNear: [143, 89, 98],
           hill: [110, 96, 82], grass: '#74a842', grassDark: '#4f7a2c', soil: '#b57245', soilDark: '#8c5330',
           pillar: [168, 96, 58], pillarLight: [219, 146, 98], pillarDark: [114, 59, 32],
-          cloud: 'rgba(255, 239, 214, 0.82)', stars: 0.1, moon: 0
+          cloud: 'rgba(255, 239, 214, 0.82)', stars: 0.1
         },
         { // Sunset Dusk
           skyTop: [54, 72, 122], skyMid: [158, 98, 124], skyBot: [245, 156, 118],
-          sunColor: '#ffd2a6', sunGlow: 'rgba(255, 140, 105, 0.35)',
+          sunColor: '#ffd2a6', sunGlow: 'rgba(255, 140, 105, 0.36)',
           mFar: [86, 78, 114], mNear: [62, 58, 90],
           hill: [52, 76, 82], grass: '#3e8064', grassDark: '#275743', soil: '#7a5248', soilDark: '#593932',
           pillar: [58, 116, 128], pillarLight: [108, 168, 176], pillarDark: [35, 76, 86],
-          cloud: 'rgba(255, 206, 188, 0.5)', stars: 0.65, moon: 0.45
+          cloud: 'rgba(255, 206, 188, 0.5)', stars: 0.65
         },
         { // Crisp Midnight
           skyTop: [19, 34, 62], skyMid: [34, 62, 102], skyBot: [66, 106, 140],
-          sunColor: '#eef4ff', sunGlow: 'rgba(200, 224, 255, 0.25)',
+          sunColor: '#eef4ff', sunGlow: 'rgba(200, 224, 255, 0.28)',
           mFar: [32, 54, 86], mNear: [24, 42, 70],
           hill: [26, 62, 68], grass: '#2d7a64', grassDark: '#1c5244', soil: '#52494a', soilDark: '#3b3334',
           pillar: [62, 134, 142], pillarLight: [118, 198, 202], pillarDark: [34, 84, 92],
-          cloud: 'rgba(182, 206, 232, 0.22)', stars: 1, moon: 1
+          cloud: 'rgba(182, 206, 232, 0.22)', stars: 1
         }
       ];
 
@@ -601,8 +793,8 @@
       let pillarsSpawned = 0;
 
       const bird = {
-        x: 130,
-        y: PLAY_H * 0.45,
+        x: 112,
+        y: PLAY_H * 0.46,
         vy: 0,
         angle: 0,
         wingPhase: 0,
@@ -614,33 +806,38 @@
 
       let pillars = [];
       let particles = [];
+      let sparks = [];      // Fast radial firecracker streak sparks!
+      let shockwaves = [];  // Expanding bright crash rings!
       let popups = [];
       let clouds = [];
       let stars = [];
+      let secondaryPopDone = false;
+      let crashOrigin = { x: 0, y: 0 };
 
       function initScenery() {
         clouds = [];
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 11; i++) {
           clouds.push({
-            x: Math.random() * 980,
-            y: 34 + Math.random() * 145,
-            scale: 0.55 + Math.random() * 0.75,
-            speed: 10 + Math.random() * 18
+            x: Math.random() * 1100,
+            y: -160 + Math.random() * 390,
+            scale: 0.6 + Math.random() * 0.8,
+            speed: 9 + Math.random() * 16
           });
         }
         stars = [];
-        for (let i = 0; i < 42; i++) {
+        for (let i = 0; i < 58; i++) {
           stars.push({
-            x: Math.random() * 980,
-            y: 12 + Math.random() * 185,
-            r: 0.9 + Math.random() * 1.4,
+            x: Math.random() * 1100,
+            y: -220 + Math.random() * 480,
+            r: 0.9 + Math.random() * 1.5,
             twinkle: Math.random() * Math.PI * 2
           });
         }
       }
 
       function getBirdHomeX() {
-        return Math.round(Math.max(78, Math.min(185, worldW * 0.24)));
+        // Keep bird left-of-center so player sees 2+ upcoming pillars clearly
+        return Math.round(Math.max(88, Math.min(185, worldW * 0.19)));
       }
 
       function syncModeUI() {
@@ -655,6 +852,10 @@
       function syncMuteUI() {
         soundOnIcon.classList.toggle('hidden', muted);
         soundOffIcon.classList.toggle('hidden', !muted);
+        if (masterGain && audioCtx) {
+          masterGain.gain.setTargetAtTime(muted ? 0 : 0.9, audioCtx.currentTime, 0.03);
+        }
+        if (muted) updateFlightAudio(false, 0, 0, time);
       }
 
       function resetGame() {
@@ -671,9 +872,10 @@
         deathTimer = 0;
         invulnTimer = 0;
         pillarsSpawned = 0;
+        secondaryPopDone = false;
 
         bird.x = getBirdHomeX();
-        bird.y = PLAY_H * 0.45;
+        bird.y = PLAY_H * 0.46;
         bird.vy = 0;
         bird.angle = 0;
         bird.wingPhase = 0;
@@ -683,7 +885,10 @@
 
         pillars = [];
         particles = [];
+        sparks = [];
+        shockwaves = [];
         popups = [];
+        updateFlightAudio(false, 0, 0, time);
         gameOverUI.classList.add('hidden');
         shareHint.textContent = 'Tap or press Space to retry';
         syncModeUI();
@@ -693,25 +898,23 @@
         const cfg = MODES[currentMode];
         pillarsSpawned++;
         const gap = Math.max(cfg.minGap, cfg.baseGap - score * cfg.gapShrink);
-        const marginTop = 44;
-        const marginBot = 46;
+        const marginTop = 58;
+        const marginBot = 58;
         const minCenter = marginTop + gap / 2;
         const maxCenter = PLAY_H - marginBot - gap / 2;
-        const center = minCenter + Math.random() * Math.max(10, maxCenter - minCenter);
+        const center = minCenter + Math.random() * Math.max(12, maxCenter - minCenter);
 
-        // Moving pillars start around pillar #7 (after player warms up)
-        const moving = pillarsSpawned >= 7 && (score >= 6 && Math.random() < (currentMode === 'dash' ? 0.5 : 0.36));
-        const moveAmp = moving ? Math.min(34, (center - minCenter) * 0.85, (maxCenter - center) * 0.85) : 0;
+        // Moving pillars start around pillar #8 after player settles in smoothly
+        const moving = pillarsSpawned >= 8 && (score >= 7 && Math.random() < (currentMode === 'dash' ? 0.45 : 0.3));
+        const moveAmp = moving ? Math.min(34, (center - minCenter) * 0.8, (maxCenter - center) * 0.8) : 0;
         const activeMove = moveAmp > 12;
 
-        // Every pillar gets a golden ring in the center for combo thrill
         const hasRing = pillarsSpawned % 2 === 0 || Math.random() < 0.55;
-        // Occasional shield orb if player doesn't already hold one
         const hasShield = !bird.hasShield && pillarsSpawned >= 9 && pillarsSpawned % 11 === 0;
 
         pillars.push({
           x: startX,
-          w: 54,
+          w: 50,
           baseCenter: center,
           center,
           gap,
@@ -719,23 +922,22 @@
           nearMissed: false,
           moving: activeMove,
           moveAmp: activeMove ? moveAmp : 0,
-          moveSpeed: 1.55 + Math.random() * 0.75,
+          moveSpeed: 1.2 + Math.random() * 0.55,
           movePhase: Math.random() * Math.PI * 2,
           hasRing,
           ringCollected: false,
           hasShield,
           shieldCollected: false,
-          shieldOffset: (Math.random() - 0.5) * (gap * 0.24)
+          shieldOffset: (Math.random() - 0.5) * (gap * 0.22)
         });
       }
 
-      function addParticles(x, y, count, color, speedMin, speedMax, sizeMin, sizeMax, gravity = 320, lifeMin = 0.28, lifeMax = 0.62) {
+      function addParticles(x, y, count, color, speedMin, speedMax, sizeMin, sizeMax, gravity = 220, lifeMin = 0.28, lifeMax = 0.65) {
         for (let i = 0; i < count; i++) {
           const ang = Math.random() * Math.PI * 2;
           const spd = speedMin + Math.random() * (speedMax - speedMin);
           particles.push({
-            x,
-            y,
+            x, y,
             vx: Math.cos(ang) * spd,
             vy: Math.sin(ang) * spd - 35,
             size: sizeMin + Math.random() * (sizeMax - sizeMin),
@@ -743,13 +945,40 @@
             gravity,
             life: lifeMin + Math.random() * (lifeMax - lifeMin),
             maxLife: lifeMax,
-            shape: Math.random() < 0.35 ? 'diamond' : 'circle'
+            shape: Math.random() < 0.4 ? 'diamond' : 'circle'
+          });
+        }
+      }
+
+      // Dramatic firecracker spark streaks + glowing halo shockwaves
+      const SPARK_COLORS = ['#ffffff', '#fef08a', '#fde047', '#fbbf24', '#fb923c', '#ef4444'];
+      function addFirecrackerBurst(x, y, count, colors = SPARK_COLORS, maxSpeed = 380, withRing = true) {
+        if (withRing) {
+          shockwaves.push({ x, y, r: 8, maxR: 108, color: '#fef08a', width: 9, life: 0.36, maxLife: 0.36 });
+          shockwaves.push({ x, y, r: 4, maxR: 72, color: '#fb923c', width: 5, life: 0.26, maxLife: 0.26 });
+        }
+        for (let i = 0; i < count; i++) {
+          const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.28;
+          const spd = 95 + Math.random() * (maxSpeed - 95);
+          const color = colors[Math.floor(Math.random() * colors.length)];
+          const maxLife = 0.34 + Math.random() * 0.48;
+          sparks.push({
+            x, y,
+            vx: Math.cos(ang) * spd,
+            vy: Math.sin(ang) * spd - 30,
+            len: 10 + Math.random() * 18,
+            width: 2 + Math.random() * 2.5,
+            color,
+            drag: 0.94 + Math.random() * 0.03,
+            gravity: 240 + Math.random() * 160,
+            life: maxLife,
+            maxLife
           });
         }
       }
 
       function addPopup(x, y, text, color, big = false) {
-        popups.push({ x, y, text, color, big, life: 0.85, maxLife: 0.85 });
+        popups.push({ x, y, text, color, big, life: 0.9, maxLife: 0.9 });
       }
 
       function triggerShake(amp, dur) {
@@ -758,19 +987,22 @@
       }
 
       function flap() {
+        ensureAudio();
         const cfg = MODES[currentMode];
         if (state === 'ready') {
           state = 'playing';
-          const firstX = Math.max(worldW * 0.72, bird.x + 250);
+          // Spawn TWO visible pillars immediately so the player can read the route ahead!
+          const firstX = bird.x + 195;
           spawnPillar(firstX);
+          spawnPillar(firstX + cfg.baseSpacing);
         }
         if (state === 'playing') {
           bird.vy = cfg.jumpVel;
-          bird.squash = 1.24;
-          bird.wingPhase = 0.35;
+          bird.squash = 1.22;
+          bird.wingPhase = 0.3;
           playFlap();
-          addParticles(bird.x - 10, bird.y + 6, 5, 'rgba(255,255,255,0.88)', 35, 95, 2, 4.2, 80, 0.2, 0.38);
-        } else if (state === 'dead' && deathTimer > 0.42) {
+          addParticles(bird.x - 10, bird.y + 6, 5, 'rgba(255,255,255,0.9)', 28, 78, 2, 4, 45, 0.2, 0.38);
+        } else if (state === 'dead' && deathTimer > 0.55) {
           resetGame();
         }
       }
@@ -784,22 +1016,28 @@
         return { label: 'Rising Flyer', icon: '✦', bg: '#f1f5f9', color: '#475569' };
       }
 
-      function die() {
+      function die(impactX = bird.x, impactY = bird.y) {
         if (state === 'dead') return;
         state = 'dead';
         deathTimer = 0;
-        hitstop = 0.065;
-        flashAlpha = 0.6;
-        triggerShake(9, 0.32);
+        secondaryPopDone = false;
+        crashOrigin = { x: impactX, y: impactY };
+        hitstop = 0.07;
+        flashAlpha = 0.68;
+        triggerShake(11, 0.42);
+        updateFlightAudio(false, 0, 0, time);
         playCrash();
-        addParticles(bird.x, bird.y, 24, '#f59e0b', 90, 290, 3, 6.5, 420, 0.45, 0.9);
-        addParticles(bird.x, bird.y, 12, '#fef3c7', 70, 210, 2.5, 5, 280, 0.4, 0.8);
+
+        // Big firecracker explosion right at the impact point!
+        addFirecrackerBurst(impactX, impactY, 34, SPARK_COLORS, 390, true);
+        addParticles(impactX, impactY, 20, '#fbbf24', 80, 250, 3, 6.2, 290, 0.45, 0.95);
+        addParticles(impactX, impactY, 14, '#fff7ed', 65, 200, 2.5, 5, 190, 0.4, 0.85);
 
         if (score > bestScores[currentMode]) {
           bestScores[currentMode] = score;
           storageSet(STORAGE_PREFIX + 'best_' + currentMode, String(score));
           isNewBest = true;
-          setTimeout(playNewBest, 160);
+          setTimeout(playNewBest, 260);
         }
         syncModeUI();
 
@@ -820,13 +1058,13 @@
 
       function absorbHit() {
         bird.hasShield = false;
-        invulnTimer = 1.15;
-        hitstop = 0.05;
-        flashAlpha = 0.4;
-        triggerShake(6, 0.22);
+        invulnTimer = 1.25;
+        hitstop = 0.055;
+        flashAlpha = 0.42;
+        triggerShake(7, 0.25);
         playShieldBreak();
-        addParticles(bird.x, bird.y, 20, '#38bdf8', 110, 260, 2.5, 5.5, 160, 0.35, 0.7);
-        addPopup(bird.x + 8, bird.y - 24, 'SHIELDED!', '#38bdf8', true);
+        addFirecrackerBurst(bird.x, bird.y, 20, ['#e0f2fe', '#7dd3fc', '#38bdf8', '#ffffff'], 280, true);
+        addPopup(bird.x + 8, bird.y - 26, 'SHIELDED!', '#38bdf8', true);
       }
 
       function update(dt) {
@@ -842,67 +1080,80 @@
         // Ambient clouds always drift gently
         for (const c of clouds) {
           c.x -= (c.speed + (state === 'playing' ? scrollSpeed * 0.08 : 0)) * dt;
-          if (c.x < -120) {
+          if (c.x < -140) {
             c.x = worldW + 90 + Math.random() * 80;
-            c.y = 30 + Math.random() * 145;
-            c.scale = 0.55 + Math.random() * 0.75;
+            c.y = Math.max(viewTop + 34, -140) + Math.random() * Math.max(160, (PLAY_H * 0.58 - viewTop));
+            c.scale = 0.6 + Math.random() * 0.8;
           }
         }
 
         // Flash & shake decay
-        if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - dt * 2.2);
+        if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - dt * 2.1);
         if (shakeTime > 0) shakeTime = Math.max(0, shakeTime - dt);
         if (invulnTimer > 0) invulnTimer = Math.max(0, invulnTimer - dt);
 
-        // Blink logic
         bird.blinkTimer -= dt;
         if (bird.blinkTimer < -0.11) bird.blinkTimer = 2.1 + Math.random() * 2.4;
-
-        // Recover squash
-        bird.squash += (1 - bird.squash) * Math.min(1, dt * 11);
+        bird.squash += (1 - bird.squash) * Math.min(1, dt * 10);
 
         if (state === 'ready') {
-          groundX = (groundX + cfg.startSpeed * 0.45 * dt) % 48;
-          bgScroll += 10 * dt;
-          bird.y = PLAY_H * 0.44 + Math.sin(time * 3.4) * 11;
-          bird.angle = Math.cos(time * 3.4) * 0.14;
-          bird.wingPhase += dt * 10;
-          // Gentle ribbon preview
+          groundX = (groundX + cfg.startSpeed * 0.42 * dt) % 48;
+          bgScroll += 8 * dt;
+          bird.y = PLAY_H * 0.46 + Math.sin(time * 2.8) * 12;
+          bird.angle = Math.cos(time * 2.8) * 0.12;
+          bird.wingPhase += dt * 9;
           bird.trail.unshift({ x: bird.x - 10, y: bird.y });
-          for (let i = 1; i < bird.trail.length; i++) bird.trail[i].x -= cfg.startSpeed * 0.45 * dt;
+          for (let i = 1; i < bird.trail.length; i++) bird.trail[i].x -= cfg.startSpeed * 0.42 * dt;
           if (bird.trail.length > 16) bird.trail.pop();
-          return;
-        }
-
-        if (state === 'dead') {
+          updateFlightAudio(false, 0, 0, time);
+        } else if (state === 'dead') {
           deathTimer += dt;
-          bird.vy = Math.min(cfg.maxFall, bird.vy + cfg.gravity * dt);
+          bird.vy = Math.min(cfg.maxFall + 110, bird.vy + cfg.gravity * 1.1 * dt);
           bird.y = Math.min(PLAY_H - 12, bird.y + bird.vy * dt);
-          bird.angle = Math.min(Math.PI * 0.55, bird.angle + dt * 5.2);
+          bird.angle = Math.min(Math.PI * 0.55, bird.angle + dt * 4.5);
+
+          // Secondary firecracker spark pop ~120ms after impact!
+          if (!secondaryPopDone && deathTimer > 0.12) {
+            secondaryPopDone = true;
+            addFirecrackerBurst(
+              crashOrigin.x + (Math.random() - 0.5) * 18,
+              crashOrigin.y + (Math.random() - 0.5) * 18,
+              16,
+              ['#ffffff', '#fef08a', '#fb923c'],
+              260,
+              false
+            );
+          }
+          updateFlightAudio(false, 0, 0, time);
         } else {
-          // Playing
+          // Playing — smooth floaty physics with subtle apex hang-time
           scrollSpeed = Math.min(cfg.maxSpeed, cfg.startSpeed + score * cfg.speedRamp);
+          const speedFrac = (scrollSpeed - cfg.startSpeed) / Math.max(1, cfg.maxSpeed - cfg.startSpeed);
           groundX = (groundX + scrollSpeed * dt) % 48;
           bgScroll += scrollSpeed * 0.18 * dt;
 
-          bird.vy = Math.min(cfg.maxFall, bird.vy + cfg.gravity * dt);
+          // Hang-time smoothing right around the jump peak makes flying feel silky smooth
+          const apexFactor = Math.abs(bird.vy) < 48 ? 0.78 : 1.0;
+          bird.vy = Math.min(cfg.maxFall, bird.vy + cfg.gravity * apexFactor * dt);
           bird.y += bird.vy * dt;
-          bird.wingPhase += dt * (bird.vy < 0 ? 18 : 9);
+          bird.wingPhase += dt * (bird.vy < 0 ? 17 : 8.5);
 
-          const targetAngle = Math.max(-0.52, Math.min(1.02, bird.vy / 430));
-          bird.angle += (targetAngle - bird.angle) * Math.min(1, dt * 12);
+          const targetAngle = Math.max(-0.42, Math.min(0.76, bird.vy / 340));
+          bird.angle += (targetAngle - bird.angle) * Math.min(1, dt * 10);
+
+          updateFlightAudio(true, speedFrac, bird.vy, time);
 
           // Ribbon trail
           bird.trail.unshift({ x: bird.x - 11, y: bird.y + 1 });
           for (let i = 1; i < bird.trail.length; i++) {
             bird.trail[i].x -= scrollSpeed * dt;
           }
-          if (bird.trail.length > 18) bird.trail.pop();
+          if (bird.trail.length > 20) bird.trail.pop();
 
-          // Ceiling soft bounce clamp (never unfairly kills you at top!)
+          // Soft top ceiling clamp
           if (bird.y < 14) {
             bird.y = 14;
-            if (bird.vy < 0) bird.vy = 20;
+            if (bird.vy < 0) bird.vy = 18;
           }
 
           // Ground hit
@@ -910,21 +1161,22 @@
             bird.y = PLAY_H - 12;
             if (bird.hasShield && invulnTimer <= 0) {
               absorbHit();
-              bird.vy = cfg.jumpVel * 0.92;
+              bird.vy = cfg.jumpVel * 0.9;
             } else if (invulnTimer <= 0) {
-              die();
+              die(bird.x, PLAY_H - 4);
             }
           }
 
-          // Spawn next pillar smoothly
-          const spacing = Math.max(cfg.minSpacing, cfg.baseSpacing - score * 0.9);
-          const last = pillars[pillars.length - 1];
-          if (!last || last.x < worldW - spacing) {
-            spawnPillar(last ? Math.max(worldW + 40, last.x + spacing) : worldW + 40);
+          // Keep plenty of pillars queued ahead beyond right edge
+          const spacing = Math.max(cfg.minSpacing, cfg.baseSpacing - score * 0.7);
+          let last = pillars[pillars.length - 1];
+          while (!last || last.x < worldW + spacing) {
+            spawnPillar(last ? last.x + spacing : worldW + 40);
+            last = pillars[pillars.length - 1];
           }
 
           // Update pillars & collisions
-          const hitR = 10.5;
+          const hitR = 10;
           for (let i = pillars.length - 1; i >= 0; i--) {
             const p = pillars[i];
             p.x -= scrollSpeed * dt;
@@ -935,38 +1187,38 @@
             const topH = p.center - p.gap / 2;
             const botY = p.center + p.gap / 2;
 
-            // Golden center ring pickup
+            // Golden ring collectible
             if (p.hasRing && !p.ringCollected) {
               const rx = p.x + p.w / 2;
               const ry = p.center;
-              const dist = Math.hypot(bird.x - rx, bird.y - ry);
-              if (dist < 28) {
+              if (Math.hypot(bird.x - rx, bird.y - ry) < 30) {
                 p.ringCollected = true;
                 combo++;
                 if (combo > maxCombo) maxCombo = combo;
                 const bonus = combo >= 3 ? 2 : 1;
                 score += bonus;
                 playScore(true, combo);
-                addParticles(rx, ry, 14, '#fbbf24', 60, 175, 2.2, 4.8, 120, 0.25, 0.55);
-                addPopup(rx, ry - 20, combo >= 2 ? `PERFECT x${combo}` : '+1 RING', '#fbbf24', combo >= 2);
+                addFirecrackerBurst(rx, ry, 10, ['#fef08a', '#fbbf24', '#ffffff'], 165, false);
+                addParticles(rx, ry, 10, '#fbbf24', 50, 150, 2, 4.5, 90, 0.25, 0.52);
+                addPopup(rx, ry - 22, combo >= 2 ? `PERFECT x${combo}` : '+1 RING', '#fbbf24', combo >= 2);
                 p.passed = true;
               }
             }
 
-            // Shield orb pickup
+            // Shield orb collectible
             if (p.hasShield && !p.shieldCollected) {
               const sx = p.x + p.w / 2;
               const sy = p.center + p.shieldOffset;
-              if (Math.hypot(bird.x - sx, bird.y - sy) < 26) {
+              if (Math.hypot(bird.x - sx, bird.y - sy) < 28) {
                 p.shieldCollected = true;
                 bird.hasShield = true;
                 playShieldPickup();
-                addParticles(sx, sy, 14, '#38bdf8', 50, 150, 2.2, 4.5, 60, 0.25, 0.55);
-                addPopup(sx, sy - 20, 'SHIELD!', '#38bdf8', true);
+                addFirecrackerBurst(sx, sy, 10, ['#e0f2fe', '#38bdf8', '#ffffff'], 155, false);
+                addPopup(sx, sy - 22, 'SHIELD!', '#38bdf8', true);
               }
             }
 
-            // Pillar passed normally
+            // Normal pillar pass
             if (!p.passed && p.x + p.w < bird.x - hitR) {
               p.passed = true;
               score += 1;
@@ -979,7 +1231,7 @@
               addPopup(bird.x + 12, bird.y - 26, '+1', '#fef9c3', false);
             }
 
-            // Collision with top/bottom pipe rectangles (with generous corner radius forgiveness)
+            // Collision with forgiving rounded hitbox
             if (bird.x + hitR > p.x + 2 && bird.x - hitR < p.x + p.w - 2) {
               const hitTop = bird.y - hitR < topH - 1;
               const hitBot = bird.y + hitR > botY + 1;
@@ -987,32 +1239,33 @@
                 if (invulnTimer <= 0) {
                   if (bird.hasShield) {
                     absorbHit();
-                    bird.vy = hitTop ? 140 : cfg.jumpVel * 0.85;
+                    bird.vy = hitTop ? 105 : cfg.jumpVel * 0.85;
                   } else {
-                    die();
+                    const ix = Math.max(p.x, Math.min(p.x + p.w, bird.x + hitR * 0.6));
+                    const iy = hitTop ? Math.min(topH, bird.y) : Math.max(botY, bird.y);
+                    die(ix, iy);
                   }
                 }
               } else if (!p.nearMissed && bird.x > p.x + p.w * 0.35 && bird.x < p.x + p.w * 0.78) {
-                // Near-miss spark bonus if skimming within 11px of a lip
                 const dTop = (bird.y - hitR) - topH;
                 const dBot = botY - (bird.y + hitR);
-                if ((dTop >= 0 && dTop < 11) || (dBot >= 0 && dBot < 11)) {
+                if ((dTop >= 0 && dTop < 12) || (dBot >= 0 && dBot < 12)) {
                   p.nearMissed = true;
                   playNearMiss();
                   const sy = dTop < dBot ? topH : botY;
-                  addParticles(bird.x, sy, 8, '#fde047', 65, 160, 1.8, 3.6, 200, 0.2, 0.4);
+                  addFirecrackerBurst(bird.x, sy, 8, ['#fef08a', '#fb923c', '#ffffff'], 150, false);
                   addPopup(bird.x, bird.y - 22, 'CLOSE!', '#fde68a', false);
                 }
               }
             }
 
-            if (p.x + p.w < -40) {
+            if (p.x + p.w < -60) {
               pillars.splice(i, 1);
             }
           }
         }
 
-        // Particles update
+        // Update particles
         for (let i = particles.length - 1; i >= 0; i--) {
           const pt = particles[i];
           pt.vy += pt.gravity * dt;
@@ -1022,7 +1275,27 @@
           if (pt.life <= 0) particles.splice(i, 1);
         }
 
-        // Floating popups update
+        // Update firecracker streak sparks
+        for (let i = sparks.length - 1; i >= 0; i--) {
+          const sp = sparks[i];
+          sp.vx *= Math.pow(sp.drag, dt * 60);
+          sp.vy = sp.vy * Math.pow(sp.drag, dt * 60) + sp.gravity * dt;
+          sp.x += sp.vx * dt;
+          sp.y += sp.vy * dt;
+          sp.life -= dt;
+          if (sp.life <= 0) sparks.splice(i, 1);
+        }
+
+        // Update expanding shockwave halos
+        for (let i = shockwaves.length - 1; i >= 0; i--) {
+          const sw = shockwaves[i];
+          sw.life -= dt;
+          const prog = 1 - Math.max(0, sw.life / sw.maxLife);
+          sw.r = 8 + (sw.maxR - 8) * (1 - Math.pow(1 - prog, 3));
+          if (sw.life <= 0) shockwaves.splice(i, 1);
+        }
+
+        // Update popups
         for (let i = popups.length - 1; i >= 0; i--) {
           const pp = popups[i];
           pp.y -= 42 * dt;
@@ -1036,7 +1309,6 @@
         const i0 = Math.floor(cycle);
         const i1 = (i0 + 1) % PALETTES.length;
         const rawT = cycle - i0;
-        // Hold each sky richly, transition cleanly during last 30% of each 10-point band
         const t = rawT < 0.7 ? 0 : (rawT - 0.7) / 0.3;
         return { p0: PALETTES[i0], p1: PALETTES[i1], t };
       }
@@ -1044,16 +1316,16 @@
       function drawMountains(offset, baseH, amp1, amp2, freq, color) {
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.moveTo(0, PLAY_H + 4);
+        ctx.moveTo(-20, PLAY_H + 8);
         const step = 16;
-        for (let x = 0; x <= worldW + step; x += step) {
+        for (let x = -20; x <= worldW + step; x += step) {
           const wx = x + offset;
           const y = baseH
             - Math.abs(Math.sin(wx * freq)) * amp1
             - Math.sin(wx * freq * 2.1 + 1.2) * amp2;
           ctx.lineTo(x, y);
         }
-        ctx.lineTo(worldW + step, PLAY_H + 4);
+        ctx.lineTo(worldW + step, PLAY_H + 8);
         ctx.closePath();
         ctx.fill();
       }
@@ -1074,22 +1346,18 @@
         const light = lerpRgb(p0.pillarLight, p1.pillarLight, t);
         const dark = lerpRgb(p0.pillarDark, p1.pillarDark, t);
 
-        // Main shaft
         ctx.fillStyle = main;
         ctx.fillRect(x, y, w, h);
 
-        // Specular bevel strip
         ctx.fillStyle = light;
-        ctx.fillRect(x + 6, y, 10, h);
+        ctx.fillRect(x + 6, y, 9, h);
         ctx.fillStyle = 'rgba(255,255,255,0.22)';
-        ctx.fillRect(x + 9, y, 3, h);
+        ctx.fillRect(x + 8.5, y, 3, h);
 
-        // Shadow edge
         ctx.fillStyle = dark;
-        ctx.fillRect(x + w - 10, y, 10, h);
+        ctx.fillRect(x + w - 9, y, 9, h);
 
-        // Architectural cap
-        const capH = 20;
+        const capH = 22;
         const capW = w + 10;
         const capX = x - 5;
         const capY = isTop ? y + h - capH : y;
@@ -1099,16 +1367,15 @@
         ctx.fill();
 
         ctx.fillStyle = light;
-        ctx.fillRect(capX + 6, capY + 2, 11, capH - 4);
+        ctx.fillRect(capX + 6, capY + 2, 10, capH - 4);
         ctx.fillStyle = dark;
-        ctx.fillRect(capX + capW - 11, capY + 2, 10, capH - 4);
+        ctx.fillRect(capX + capW - 10, capY + 2, 9, capH - 4);
 
         ctx.strokeStyle = 'rgba(15, 23, 42, 0.38)';
         ctx.lineWidth = 1.6;
         roundRectPath(capX, capY, capW, capH, 5);
         ctx.stroke();
 
-        // Outer shaft border lines
         ctx.strokeStyle = 'rgba(15, 23, 42, 0.3)';
         ctx.beginPath();
         ctx.moveTo(x, y);
@@ -1119,7 +1386,6 @@
       }
 
       function drawBird() {
-        // Ribbon trail
         if (bird.trail.length > 1) {
           ctx.save();
           ctx.lineCap = 'round';
@@ -1127,8 +1393,8 @@
             const frac = 1 - i / bird.trail.length;
             ctx.strokeStyle = bird.hasShield
               ? `rgba(56, 189, 248, ${frac * 0.55})`
-              : `rgba(255, 198, 66, ${frac * 0.58})`;
-            ctx.lineWidth = frac * 7;
+              : `rgba(255, 198, 66, ${frac * 0.62})`;
+            ctx.lineWidth = frac * 7.5;
             ctx.beginPath();
             ctx.moveTo(bird.trail[i].x, bird.trail[i].y);
             ctx.lineTo(bird.trail[i + 1].x, bird.trail[i + 1].y);
@@ -1145,7 +1411,6 @@
         ctx.rotate(bird.angle);
         ctx.scale(1 / bird.squash, bird.squash);
 
-        // Shield aura
         if (bird.hasShield) {
           ctx.save();
           ctx.strokeStyle = '#38bdf8';
@@ -1170,7 +1435,7 @@
         ctx.closePath();
         ctx.fill();
 
-        // Body (vibrant amber-gold handcrafted swift)
+        // Body
         const bodyGrad = ctx.createLinearGradient(0, -13, 0, 13);
         bodyGrad.addColorStop(0, '#fde047');
         bodyGrad.addColorStop(0.55, '#f59e0b');
@@ -1183,13 +1448,13 @@
         ctx.fill();
         ctx.stroke();
 
-        // Cream belly highlight
+        // Belly
         ctx.fillStyle = '#fef3c7';
         ctx.beginPath();
         ctx.ellipse(2, 5.5, 9.5, 5, 0, 0, Math.PI);
         ctx.fill();
 
-        // Wing (animated flap)
+        // Wing
         const wingFlap = Math.sin(bird.wingPhase) * 0.65;
         ctx.save();
         ctx.translate(-3, 1);
@@ -1249,85 +1514,84 @@
       function draw() {
         ctx.save();
 
-        // Camera shake
         if (shakeTime > 0) {
-          const sx = (Math.random() - 0.5) * 2 * shakeAmp * (shakeTime / 0.32);
-          const sy = (Math.random() - 0.5) * 2 * shakeAmp * (shakeTime / 0.32);
-          ctx.translate(sx, sy);
+          const k = shakeTime / 0.42;
+          ctx.translate((Math.random() - 0.5) * 2 * shakeAmp * k, (Math.random() - 0.5) * 2 * shakeAmp * k);
         }
 
         const { p0, p1, t } = getActivePalette();
 
-        // Sky gradient
-        const skyGrad = ctx.createLinearGradient(0, 0, 0, PLAY_H);
+        // Panoramic sky covers full viewport from viewTop to PLAY_H
+        const skyGrad = ctx.createLinearGradient(0, viewTop, 0, PLAY_H);
         skyGrad.addColorStop(0, lerpRgb(p0.skyTop, p1.skyTop, t));
-        skyGrad.addColorStop(0.55, lerpRgb(p0.skyMid, p1.skyMid, t));
+        skyGrad.addColorStop(0.6, lerpRgb(p0.skyMid, p1.skyMid, t));
         skyGrad.addColorStop(1, lerpRgb(p0.skyBot, p1.skyBot, t));
         ctx.fillStyle = skyGrad;
-        ctx.fillRect(-12, -12, worldW + 24, WORLD_H + 24);
+        ctx.fillRect(-20, viewTop - 20, worldW + 40, PLAY_H - viewTop + 30);
 
-        // Twinkling stars
+        // Stars
         const starAlpha = lerp(p0.stars, p1.stars, t);
         if (starAlpha > 0.02) {
           for (const s of stars) {
             const tw = 0.45 + 0.55 * Math.sin(time * 2.5 + s.twinkle);
             ctx.fillStyle = `rgba(255, 250, 232, ${starAlpha * tw})`;
             ctx.beginPath();
-            ctx.arc(s.x % (worldW + 20), s.y, s.r, 0, Math.PI * 2);
+            ctx.arc(((s.x % (worldW + 20)) + worldW + 20) % (worldW + 20), s.y, s.r, 0, Math.PI * 2);
             ctx.fill();
           }
         }
 
-        // Sun / Moon
+        // Sun / Moon positioned in upper visible sky
         const sunX = worldW * 0.78;
-        const sunY = 74 + Math.sin(time * 0.12) * 4;
-        const glow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 64);
+        const sunY = viewTop + 98 + Math.sin(time * 0.12) * 4;
+        const glow = ctx.createRadialGradient(sunX, sunY, 8, sunX, sunY, 72);
         glow.addColorStop(0, t < 0.5 ? p0.sunGlow : p1.sunGlow);
         glow.addColorStop(1, 'rgba(255,255,255,0)');
         ctx.fillStyle = glow;
         ctx.beginPath();
-        ctx.arc(sunX, sunY, 64, 0, Math.PI * 2);
+        ctx.arc(sunX, sunY, 72, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.fillStyle = t < 0.5 ? p0.sunColor : p1.sunColor;
         ctx.beginPath();
-        ctx.arc(sunX, sunY, 24, 0, Math.PI * 2);
+        ctx.arc(sunX, sunY, 26, 0, Math.PI * 2);
         ctx.fill();
 
-        // Drifting clouds
+        // Clouds
         const cloudColor = t < 0.5 ? p0.cloud : p1.cloud;
         for (const c of clouds) {
-          drawCloud(c.x, c.y, c.scale, cloudColor);
+          if (c.y > viewTop - 60 && c.y < PLAY_H - 60) {
+            drawCloud(c.x, c.y, c.scale, cloudColor);
+          }
         }
 
-        // Parallax mountain ranges
+        // Parallax mountains
         const scrollRef = bgScroll;
-        drawMountains(scrollRef * 0.55, PLAY_H - 42, 62, 16, 0.0065, lerpRgb(p0.mFar, p1.mFar, t));
-        drawMountains(scrollRef * 1.15, PLAY_H - 18, 42, 12, 0.009, lerpRgb(p0.mNear, p1.mNear, t));
-        drawMountains(scrollRef * 2.1, PLAY_H + 8, 22, 6, 0.015, lerpRgb(p0.hill, p1.hill, t));
+        drawMountains(scrollRef * 0.55, PLAY_H - 54, 70, 18, 0.006, lerpRgb(p0.mFar, p1.mFar, t));
+        drawMountains(scrollRef * 1.15, PLAY_H - 22, 46, 14, 0.0088, lerpRgb(p0.mNear, p1.mNear, t));
+        drawMountains(scrollRef * 2.1, PLAY_H + 8, 24, 7, 0.014, lerpRgb(p0.hill, p1.hill, t));
 
-        // Obstacles
+        // Obstacles (top pillars extend cleanly into upper panoramic sky!)
         for (const p of pillars) {
           const topH = p.center - p.gap / 2;
           const botY = p.center + p.gap / 2;
 
-          // Subtle brass guide rail behind moving pillars so motion feels fair
           if (p.moving) {
             ctx.save();
             ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
             ctx.lineWidth = 3;
             ctx.setLineDash([6, 6]);
             ctx.beginPath();
-            ctx.moveTo(p.x + p.w / 2, 0);
+            ctx.moveTo(p.x + p.w / 2, viewTop - 10);
             ctx.lineTo(p.x + p.w / 2, PLAY_H);
             ctx.stroke();
             ctx.restore();
           }
 
-          drawPillarRect(p.x, -4, p.w, topH + 4, true, p0, p1, t);
+          const topStart = viewTop - 20;
+          drawPillarRect(p.x, topStart, p.w, topH - topStart, true, p0, p1, t);
           drawPillarRect(p.x, botY, p.w, PLAY_H - botY + 4, false, p0, p1, t);
 
-          // Golden ring collectible in center of gap
           if (p.hasRing && !p.ringCollected) {
             const rx = p.x + p.w / 2;
             const ry = p.center;
@@ -1336,21 +1600,19 @@
             ctx.translate(rx, ry);
             ctx.scale(pulse, pulse);
             ctx.strokeStyle = '#fde047';
-            ctx.fillStyle = 'rgba(251, 191, 36, 0.22)';
-            ctx.lineWidth = 3.2;
+            ctx.fillStyle = 'rgba(251, 191, 36, 0.24)';
+            ctx.lineWidth = 3.5;
             ctx.beginPath();
-            ctx.arc(0, 0, 12.5, 0, Math.PI * 2);
+            ctx.arc(0, 0, 14, 0, Math.PI * 2);
             ctx.fill();
             ctx.stroke();
-
             ctx.fillStyle = '#fffbeb';
             ctx.beginPath();
-            ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+            ctx.arc(0, 0, 3.6, 0, Math.PI * 2);
             ctx.fill();
             ctx.restore();
           }
 
-          // Shield orb collectible
           if (p.hasShield && !p.shieldCollected) {
             const sx = p.x + p.w / 2;
             const sy = p.center + p.shieldOffset + Math.sin(time * 5) * 4;
@@ -1360,69 +1622,109 @@
             ctx.strokeStyle = '#e0f2fe';
             ctx.lineWidth = 2;
             ctx.beginPath();
-            ctx.arc(0, 0, 12, 0, Math.PI * 2);
+            ctx.arc(0, 0, 13, 0, Math.PI * 2);
             ctx.fill();
             ctx.stroke();
-
-            // Shield glyph
             ctx.fillStyle = '#38bdf8';
             ctx.beginPath();
-            ctx.moveTo(0, -6.5);
-            ctx.lineTo(5.5, -3.5);
-            ctx.lineTo(4.5, 3);
-            ctx.lineTo(0, 7);
-            ctx.lineTo(-4.5, 3);
-            ctx.lineTo(-5.5, -3.5);
+            ctx.moveTo(0, -7);
+            ctx.lineTo(6, -3.5);
+            ctx.lineTo(5, 3.2);
+            ctx.lineTo(0, 7.5);
+            ctx.lineTo(-5, 3.2);
+            ctx.lineTo(-6, -3.5);
             ctx.closePath();
             ctx.fill();
             ctx.restore();
           }
         }
 
-        // Ground strip
+        // Ground extends seamlessly to bottom of portrait phones!
         const gBase = t < 0.5 ? p0 : p1;
+        const gBot = viewBot + 24;
         ctx.fillStyle = gBase.soil;
-        ctx.fillRect(-10, PLAY_H, worldW + 20, GROUND_H + 10);
+        ctx.fillRect(-20, PLAY_H, worldW + 40, gBot - PLAY_H);
 
-        // Diagonal terracotta stripes for crisp speed sensation
         ctx.fillStyle = gBase.soilDark;
-        for (let x = -48 - groundX; x < worldW + 48; x += 48) {
+        for (let x = -64 - groundX; x < worldW + 64; x += 48) {
           ctx.beginPath();
           ctx.moveTo(x, PLAY_H + 12);
           ctx.lineTo(x + 22, PLAY_H + 12);
-          ctx.lineTo(x + 8, WORLD_H + 4);
-          ctx.lineTo(x - 14, WORLD_H + 4);
+          ctx.lineTo(x - 14, PLAY_H + 92);
+          ctx.lineTo(x - 36, PLAY_H + 92);
           ctx.closePath();
           ctx.fill();
         }
+
+        // Deeper earth shading below scrolling strip
+        const soilShade = ctx.createLinearGradient(0, PLAY_H + 56, 0, gBot);
+        soilShade.addColorStop(0, 'rgba(0,0,0,0)');
+        soilShade.addColorStop(1, 'rgba(15,23,42,0.28)');
+        ctx.fillStyle = soilShade;
+        ctx.fillRect(-20, PLAY_H + 56, worldW + 40, gBot - (PLAY_H + 56));
 
         // Grass rim
         ctx.fillStyle = gBase.grass;
-        ctx.fillRect(-10, PLAY_H, worldW + 20, 13);
+        ctx.fillRect(-20, PLAY_H, worldW + 40, 14);
         ctx.fillStyle = gBase.grassDark;
-        ctx.fillRect(-10, PLAY_H + 10, worldW + 20, 4);
+        ctx.fillRect(-20, PLAY_H + 10, worldW + 40, 4);
 
-        // Grass notches
-        ctx.fillStyle = gBase.grassDark;
         for (let x = -24 - (groundX % 24); x < worldW + 24; x += 24) {
           ctx.beginPath();
-          ctx.moveTo(x, PLAY_H + 13);
-          ctx.lineTo(x + 6, PLAY_H + 19);
-          ctx.lineTo(x + 12, PLAY_H + 13);
+          ctx.moveTo(x, PLAY_H + 14);
+          ctx.lineTo(x + 6, PLAY_H + 20);
+          ctx.lineTo(x + 12, PLAY_H + 14);
           ctx.closePath();
           ctx.fill();
         }
 
-        // Crisp ground line
         ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(-10, PLAY_H);
-        ctx.lineTo(worldW + 10, PLAY_H);
+        ctx.moveTo(-20, PLAY_H);
+        ctx.lineTo(worldW + 20, PLAY_H);
         ctx.stroke();
 
         // Bird
         drawBird();
+
+        // Expanding firecracker shockwaves
+        for (const sw of shockwaves) {
+          const alpha = Math.max(0, sw.life / sw.maxLife);
+          ctx.save();
+          ctx.globalAlpha = alpha * 0.9;
+          ctx.strokeStyle = sw.color;
+          ctx.lineWidth = Math.max(1, sw.width * alpha);
+          ctx.beginPath();
+          ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Firecracker streak sparks (glowing lines trailing velocity vector!)
+        for (const sp of sparks) {
+          const alpha = Math.max(0, sp.life / sp.maxLife);
+          const mag = Math.hypot(sp.vx, sp.vy) || 1;
+          const nx = sp.vx / mag;
+          const ny = sp.vy / mag;
+          const tailLen = sp.len * (0.45 + 0.55 * alpha);
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.lineCap = 'round';
+          // Bright outer spark streak
+          ctx.strokeStyle = sp.color;
+          ctx.lineWidth = sp.width;
+          ctx.beginPath();
+          ctx.moveTo(sp.x, sp.y);
+          ctx.lineTo(sp.x - nx * tailLen, sp.y - ny * tailLen);
+          ctx.stroke();
+          // Hot white tip spark dot
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, Math.max(1.2, sp.width * 0.55), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
 
         // Particles
         for (const pt of particles) {
@@ -1447,64 +1749,63 @@
           const alpha = Math.max(0, pp.life / pp.maxLife);
           ctx.save();
           ctx.globalAlpha = alpha;
-          ctx.font = `800 ${pp.big ? 17 : 13}px system-ui, -apple-system, sans-serif`;
+          ctx.font = `800 ${pp.big ? 18 : 14}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = 'center';
           ctx.lineWidth = 3.5;
-          ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.75)';
           ctx.strokeText(pp.text, pp.x, pp.y);
           ctx.fillStyle = pp.color;
           ctx.fillText(pp.text, pp.x, pp.y);
           ctx.restore();
         }
 
-        // In-canvas Score HUD (clean bold arcade numerals)
+        // Score HUD sits comfortably inside top visible sky
         if (state === 'playing') {
           ctx.save();
           ctx.textAlign = 'center';
-          ctx.font = '900 44px system-ui, -apple-system, sans-serif';
-          ctx.lineWidth = 6;
+          const scoreY = viewTop + 64;
+          ctx.font = '900 48px system-ui, -apple-system, sans-serif';
+          ctx.lineWidth = 6.5;
           ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
-          ctx.strokeText(String(score), worldW / 2, 56);
+          ctx.strokeText(String(score), worldW / 2, scoreY);
           ctx.fillStyle = '#ffffff';
-          ctx.fillText(String(score), worldW / 2, 56);
+          ctx.fillText(String(score), worldW / 2, scoreY);
 
           if (combo >= 2) {
-            ctx.font = '800 14px system-ui, -apple-system, sans-serif';
+            ctx.font = '800 15px system-ui, -apple-system, sans-serif';
             ctx.lineWidth = 4;
             ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
-            ctx.strokeText(`COMBO x${combo}`, worldW / 2, 78);
+            ctx.strokeText(`COMBO x${combo}`, worldW / 2, scoreY + 24);
             ctx.fillStyle = '#fde047';
-            ctx.fillText(`COMBO x${combo}`, worldW / 2, 78);
+            ctx.fillText(`COMBO x${combo}`, worldW / 2, scoreY + 24);
           }
           ctx.restore();
         }
 
-        // Ready / Title Overlay directly on live canvas
+        // Title / Ready overlay
         if (state === 'ready') {
           ctx.save();
           ctx.textAlign = 'center';
-
           const bob = Math.sin(time * 2.8) * 3;
-          ctx.font = '900 38px system-ui, -apple-system, sans-serif';
+          const titleY = viewTop + 126;
+          ctx.font = '900 42px system-ui, -apple-system, sans-serif';
           ctx.lineWidth = 7;
           ctx.strokeStyle = 'rgba(15, 23, 42, 0.5)';
-          ctx.strokeText('SKY DASH', worldW / 2, 108 + bob);
+          ctx.strokeText('SKY DASH', worldW / 2, titleY + bob);
           ctx.fillStyle = '#fffbeb';
-          ctx.fillText('SKY DASH', worldW / 2, 108 + bob);
+          ctx.fillText('SKY DASH', worldW / 2, titleY + bob);
 
-          // Pill CTA prompt
-          const pillW = 196;
-          const pillH = 38;
-          const px = worldW / 2 - pillW / 2;
+          const pillW = 204;
+          const pillH = 40;
           const py = PLAY_H - 96;
-          const pulse = 0.92 + Math.sin(time * 5) * 0.08;
+          const pulse = 0.93 + Math.sin(time * 5) * 0.07;
           ctx.save();
           ctx.translate(worldW / 2, py + pillH / 2);
           ctx.scale(pulse, pulse);
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.74)';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
           ctx.lineWidth = 1.6;
-          roundRectPath(-pillW / 2, -pillH / 2, pillW, pillH, 19);
+          roundRectPath(-pillW / 2, -pillH / 2, pillW, pillH, 20);
           ctx.fill();
           ctx.stroke();
 
@@ -1513,20 +1814,18 @@
           ctx.textBaseline = 'middle';
           ctx.fillText('TAP OR SPACE TO FLY', 0, 1);
           ctx.restore();
-
           ctx.restore();
         }
 
         // Impact flash
         if (flashAlpha > 0) {
-          ctx.fillStyle = `rgba(255, 255, 255, ${flashAlpha})`;
-          ctx.fillRect(-10, -10, worldW + 20, WORLD_H + 20);
+          ctx.fillStyle = `rgba(255, 248, 220, ${flashAlpha})`;
+          ctx.fillRect(-20, viewTop - 20, worldW + 40, viewBot - viewTop + 40);
         }
 
         ctx.restore();
       }
 
-      // Main loop with clamped dt for identical speed across 60Hz/120Hz/144Hz
       let lastTime = 0;
       function loop(ts) {
         if (!lastTime) lastTime = ts;
@@ -1543,6 +1842,10 @@
         flap();
       });
 
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) updateFlightAudio(false, 0, 0, time);
+      });
+
       window.addEventListener('keydown', (e) => {
         if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
           e.preventDefault();
@@ -1556,6 +1859,7 @@
       });
 
       modeClassicBtn.addEventListener('click', () => {
+        ensureAudio();
         if (currentMode === 'classic') return;
         currentMode = 'classic';
         storageSet(STORAGE_PREFIX + 'mode', currentMode);
@@ -1563,6 +1867,7 @@
       });
 
       modeDashBtn.addEventListener('click', () => {
+        ensureAudio();
         if (currentMode === 'dash') return;
         currentMode = 'dash';
         storageSet(STORAGE_PREFIX + 'mode', currentMode);
@@ -1571,11 +1876,13 @@
 
       muteBtn.addEventListener('click', () => {
         muted = !muted;
+        if (!muted) ensureAudio();
         storageSet(STORAGE_PREFIX + 'muted', muted ? '1' : '0');
         syncMuteUI();
       });
 
       retryBtn.addEventListener('click', () => {
+        ensureAudio();
         resetGame();
       });
 
